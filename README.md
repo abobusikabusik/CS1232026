@@ -63,6 +63,14 @@ lab11/
 ├── README.md                — завдання роботи
 ├── starter/br2-external/    — модуль, програма eBPF і завантажувач: скопіюйте до свого каталогу
 └── submissions/
+lab12/
+├── README.md                — завдання роботи
+├── starter/br2-external/    — модулі lab12_sync і lab12_deadlock, фрагмент ядра: скопіюйте до свого каталогу
+└── submissions/
+lab13/
+├── README.md                — завдання роботи
+├── starter/br2-external/    — драйвер lab13_ring, програма lab13ctl, фрагмент ядра: скопіюйте до свого каталогу
+└── submissions/
 tools/
 ├── make-bisect-repo.sh      — навчальний репозиторій для вправи з git bisect (ЛР 3)
 ├── echo-test.py             — перевірка echo-сервера (додаткова робота з моделей I/O)
@@ -79,7 +87,9 @@ tools/
 ├── lab08-test.py            — тести clocks, ticker, whenis, loc і таймера systemd (ЛР 8)
 ├── lab09-test.py            — тести vercmp, pkgaudit і пакета lab09-pkgtools (ЛР 9)
 ├── lab10-test.py            — дерево Buildroot, образ і його запуск у QEMU (ЛР 10)
-└── lab11-test.py            — модуль, програма eBPF, верифікатор, Oops і ціна openat() (ЛР 11)
+├── lab11-test.py            — модуль, програма eBPF, верифікатор, Oops і ціна openat() (ЛР 11)
+├── lab12-test.py            — потоки ядра, черга робіт, синхронізація, lockdep і khungtaskd (ЛР 12)
+└── lab13-test.py            — драйвер символьного пристрою, poll, ioctl і блокові пристрої (ЛР 13)
 ```
 
 ## Правила

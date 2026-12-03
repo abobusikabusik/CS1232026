@@ -94,6 +94,9 @@ id_rsa
 **/lab11-bpf/src/opencount
 **/lab11-bpf/src/openbench
 
+# ЛР 13
+**/lab13-chardev/src/lab13ctl
+
 # редактори та системні файли
 .vscode/
 .idea/
