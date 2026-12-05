@@ -7,3 +7,9 @@
 #   - кожен рядок dmesg мав мітку часу [секунди.мікросекунди].
 # Назви опцій шукайте в make linux-menuconfig (клавіша /) або в
 # Documentation ядра; після збирання перевірте output/build/linux-*/.config.
+
+CONFIG_LOCALVERSION="-lab10"
+CONFIG_IKCONFIG=y
+CONFIG_IKCONFIG_PROC=y
+CONFIG_PRINTK_TIME=y
+# CONFIG_LOCALVERSION_AUTO is not set

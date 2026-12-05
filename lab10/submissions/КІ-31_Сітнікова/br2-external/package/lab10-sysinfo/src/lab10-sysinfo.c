@@ -80,8 +80,30 @@ static int all_digits(const char *s)
  */
 static int count_processes(void)
 {
-	(void)all_digits; /* приберіть цей рядок, коли використаєте all_digits() */
-	return -1;
+	DIR *dir = opendir("/proc");
+        if (!dir)
+                return -1;
+
+        int count = 0;
+        struct dirent *entry;
+
+        errno = 0;
+        while ((entry = readdir(dir)) != NULL) {
+                if (all_digits(entry->d_name))
+                        count++;
+        }
+
+        int read_error = errno;
+
+        if (closedir(dir) != 0 && read_error == 0)
+                return -1;
+
+        if (read_error != 0) {
+                errno = read_error;
+                return -1;
+        }
+
+        return count;
 }
 
 /*
@@ -93,10 +115,43 @@ static int count_processes(void)
  */
 static int scan_modules(const char *want, int *found)
 {
-	(void)want;
-	if (found)
-		*found = 0;
-	return -1;
+	FILE *f = fopen("/proc/modules", "r");
+        if (!f)
+                return -1;
+
+        if (found)
+                *found = 0;
+
+        char *line = NULL;
+        size_t capacity = 0;
+        int count = 0;
+        int read_error = 0;
+
+        while (getline(&line, &capacity, f) >= 0) {
+                char name[256];
+
+                if (sscanf(line, "%255s", name) == 1) {
+                        count++;
+
+                        if (want && found && strcmp(name, want) == 0)
+                                *found = 1;
+                }
+        }
+
+        if (ferror(f))
+                read_error = errno ? errno : EIO;
+
+        free(line);
+
+        if (fclose(f) != 0 && read_error == 0)
+                read_error = errno;
+
+        if (read_error != 0) {
+                errno = read_error;
+                return -1;
+        }
+
+        return count;
 }
 
 static const char *libc_name(void)
