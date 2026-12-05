@@ -37,4 +37,7 @@ define LAB11_BPF_INSTALL_TARGET_CMDS
 	$(INSTALL) -m 0644 $(@D)/verifier/*.bpf.o $(TARGET_DIR)/usr/lib/lab11/verifier/
 endef
 
+# BPF byte code is not x86-64 code: check-bin-arch must skip it
+LAB11_BPF_BIN_ARCH_EXCLUDE = /usr/lib/lab11
+
 $(eval $(generic-package))
