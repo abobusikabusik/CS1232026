@@ -86,16 +86,27 @@ static int print_top(int map_fd, int top)
 	unsigned long long sum = 0;
 	int n = 0;
 
-	/*
-	 * TODO 7. Обійдіть мапу map_fd і заповніть rows[0..n) та sum.
-	 * bpf_map_get_next_key(fd, NULL, &k) дає перший ключ,
-	 * bpf_map_get_next_key(fd, &prev, &k) — наступний за prev;
-	 * коли ключі скінчилися, функція повертає помилку і errno == ENOENT
-	 * (будь-яке інше errno — справжня помилка: поверніть -1).
-	 * Значення ключа — bpf_map_lookup_elem(fd, &k, &value), тип __u64.
-	 * Не більше MAX_ROWS рядків.
-	 */
-	(void)map_fd;
+	struct comm_key prev, cur;
+	int have_prev = 0;
+
+	while (n < MAX_ROWS) {
+		__u64 value;
+
+		if (bpf_map_get_next_key(map_fd, have_prev ? &prev : NULL, &cur) != 0) {
+			if (errno == ENOENT)
+				break;		  /* ключі скінчилися */
+			return -1;		  /* справжня помилка */
+		}
+		prev = cur;
+		have_prev = 1;
+		if (bpf_map_lookup_elem(map_fd, &cur, &value) != 0)
+			continue;		   /* ключ зник між двома викликами */
+		memcpy(rows[n].comm, cur.comm, COMM_LEN);
+		rows[n].count = value;
+		sum += value;
+		n++;
+	}
+	
 
 	qsort(rows, n, sizeof(rows[0]), by_count_desc);
 	printf("%-16s %10s\n", "COMM", "OPENAT");
