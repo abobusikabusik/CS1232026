@@ -96,14 +96,16 @@ struct run {
  */
 static int worker_finish(struct run *r)
 {
-	/*
-	 * TODO 2a. Зменшіть r->running на одиницю атомарно; якщо цей потік
-	 * закінчив останнім, повідомте r->done (complete). Потім спіть, доки
-	 * не викличуть kthread_stop(): у циклі, поки !kthread_should_stop(),
-	 * переводьте себе в TASK_INTERRUPTIBLE, ще раз перевіряйте
-	 * kthread_should_stop() і викликайте schedule(). Чому перевірка
-	 * потрібна між set_current_state і schedule — питання для звіту 4.
-	 */
+	if (atomic_dec_and_test(&r->running))
+		complete(&r->done);
+	while (!kthread_should_stop()) {
+		set_current_state(TASK_INTERRUPTIBLE);
+		if (kthread_should_stop()) {
+			__set_current_state(TASK_RUNNING);
+			break;
+		}
+		schedule();
+	}
 	return 0;
 }
 
@@ -122,26 +124,32 @@ static s64 run_threads(struct run *r, int (*fn)(void *), const char *tag)
 	init_completion(&r->done);
 
 	for (i = 0; i < r->nthreads; i++) {
+		struct task_struct *t;
+
 		r->arg[i].r = r;
 		r->arg[i].id = i;
-		/*
-		 * TODO 2b (1). Створіть потік: kthread_create(fn, &r->arg[i],
-		 * "lab12/%s%u", tag, i). Якщо повернулася помилка (IS_ERR),
-		 * зупиніть уже створені потоки і поверніть PTR_ERR. Прив'яжіть
-		 * потік до процесора cpu (kthread_bind) і перейдіть до
-		 * наступного онлайн-процесора по колу (cpumask_next,
-		 * cpumask_first).
-		 */
-		r->task[i] = NULL;
+		t = kthread_create(fn, &r->arg[i], "lab12/%s%u", tag, i);
+		if (IS_ERR(t)) {
+			int err = PTR_ERR(t);
+
+			while (i-- > 0)
+				kthread_stop(r->task[i]);
+			return err;
+		}
+		kthread_bind(t, cpu);
+		r->task[i] = t;
+		cpu = cpumask_next(cpu, cpu_online_mask);
+		if (cpu >= nr_cpu_ids)
+			cpu = cpumask_first(cpu_online_mask);
 	}
 
-	/*
-	 * TODO 2b (2). Запам'ятайте t0 = ktime_get_ns(), розбудіть усі потоки
-	 * (wake_up_process), дочекайтеся r->done, запам'ятайте t1. Потім
-	 * зупиніть усі потоки (kthread_stop) і поверніть t1 - t0.
-	 */
-	t0 = t1 = 0;
-	(void)cpu;
+	t0 = ktime_get_ns();
+	for (i = 0; i < r->nthreads; i++)
+		wake_up_process(r->task[i]);
+	wait_for_completion(&r->done);
+	t1 = ktime_get_ns();
+	for (i = 0; i < r->nthreads; i++)
+		kthread_stop(r->task[i]);
 	return t1 - t0;
 }
 
@@ -158,19 +166,24 @@ static __always_inline void count_once(enum mode mode)
 {
 	switch (mode) {
 	case M_NONE:
-		/* Читання, додавання, запис — три окремі кроки без захисту.
-		 * READ_ONCE/WRITE_ONCE не дають компілятору злити тисячу
-		 * ітерацій в одне додавання, але атомарності не додають. */
 		WRITE_ONCE(plain_counter, READ_ONCE(plain_counter) + 1);
 		break;
-	/*
-	 * TODO 3. Ще чотири способи збільшити лічильник:
-	 *   M_ATOMIC — atomic_counter однією атомарною операцією;
-	 *   M_SPIN   — plain_counter++ під спін-блокуванням count_lock;
-	 *   M_MUTEX  — plain_counter++ під м'ютексом count_mutex;
-	 *   M_PERCPU — копію pcpu_counter поточного процесора (this_cpu_inc).
-	 * Не забудьте суму копій для M_PERCPU у count_total().
-	 */
+	case M_ATOMIC:
+		atomic64_inc(&atomic_counter);
+		break;
+	case M_SPIN:
+		spin_lock(&count_lock);
+		plain_counter++;
+		spin_unlock(&count_lock);
+		break;
+	case M_MUTEX:
+		mutex_lock(&count_mutex);
+		plain_counter++;
+		mutex_unlock(&count_mutex);
+		break;
+	case M_PERCPU:
+		this_cpu_inc(pcpu_counter);
+		break;
 	default:
 		break;
 	}
@@ -201,8 +214,8 @@ static unsigned long count_total(enum mode mode)
 	case M_ATOMIC:
 		return atomic64_read(&atomic_counter);
 	case M_PERCPU:
-		/* TODO 3: сума per_cpu(pcpu_counter, cpu) за всіма процесорами. */
-		(void)cpu;
+		for_each_possible_cpu(cpu)
+			sum += per_cpu(pcpu_counter, cpu);
 		return sum;
 	default:
 		return READ_ONCE(plain_counter);
