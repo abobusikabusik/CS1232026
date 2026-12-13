@@ -301,25 +301,30 @@ static void cfg_writer_fn(struct work_struct *work)
 		fill_inplace(gen);
 		spin_unlock(&cfg_spin);
 		break;
-	/*
-	 * TODO 5. Оновлення ще двома способами:
-	 *   M_RW  — fill_inplace(gen) під блокуванням письменника cfg_rw;
-	 *   M_RCU — нова версія: kmalloc(GFP_KERNEL), заповнити gen і всі
-	 *           v[i]; під м'ютексом cfg_update_lock замінити вказівник
-	 *           rcu_replace_pointer(cfg_rcu, new,
-	 *           lockdep_is_held(&cfg_update_lock)); стару версію віддати
-	 *           kfree_rcu(old, rcu). Чому не kfree(old) — питання 6.
-	 */
+	case M_RW:
+		write_lock(&cfg_rw);
+		fill_inplace(gen);
+		write_unlock(&cfg_rw);
+		break;
+	case M_RCU:
+		new = kmalloc(sizeof(*new), GFP_KERNEL);
+		if (!new)
+			goto again;
+		new->gen = gen;
+		for (i = 0; i < CFG_WORDS; i++)
+			new->v[i] = gen;
+		mutex_lock(&cfg_update_lock);
+		old = rcu_replace_pointer(cfg_rcu, new, lockdep_is_held(&cfg_update_lock));
+		mutex_unlock(&cfg_update_lock);
+		kfree_rcu(old, rcu);
+		break;
 	default:
-		(void)new; (void)old; (void)i;
 		break;
 	}
 	updates = gen;
-
-	/*
-	 * TODO 5. Поки writer_on (читайте через READ_ONCE), поставте цю саму
-	 * роботу в чергу знову з затримкою в один тік (schedule_delayed_work).
-	 */
+again:
+	if (READ_ONCE(writer_on))
+		schedule_delayed_work(&cfg_writer, 1);
 }
 
 /* Прочитати конфігурацію: 0 — узгоджена версія, 1 — розірвана. */
@@ -335,17 +340,30 @@ static __always_inline int read_cfg(enum mode mode)
 		for (i = 0; i < CFG_WORDS; i++)
 			bad |= READ_ONCE(cfg_inplace.v[i]) ^ gen;
 		break;
-	/*
-	 * TODO 4. Те саме читання ще трьома способами:
-	 *   M_SPIN — cfg_inplace під спін-блокуванням cfg_spin;
-	 *   M_RW   — cfg_inplace під блокуванням читача cfg_rw (read_lock);
-	 *   M_RCU  — версію, на яку вказує cfg_rcu: усередині rcu_read_lock()
-	 *            і rcu_read_unlock() отримайте вказівник через
-	 *            rcu_dereference(cfg_rcu) і перевірте слова за ним.
-	 */
+	case M_SPIN:
+		spin_lock(&cfg_spin);
+		gen = cfg_inplace.gen;
+		for (i = 0; i < CFG_WORDS; i++)
+			bad |= cfg_inplace.v[i] ^ gen;
+		spin_unlock(&cfg_spin);
+		break;
+	case M_RW:
+		read_lock(&cfg_rw);
+		gen = cfg_inplace.gen;
+		for (i = 0; i < CFG_WORDS; i++)
+			bad |= cfg_inplace.v[i] ^ gen;
+		read_unlock(&cfg_rw);
+		break;
+	case M_RCU:
+		rcu_read_lock();
+		c = rcu_dereference(cfg_rcu);
+		gen = c->gen;
+		for (i = 0; i < CFG_WORDS; i++)
+			bad |= c->v[i] ^ gen;
+		rcu_read_unlock();
+		break;
 	default:
 		gen = 0;
-		(void)c;
 		break;
 	}
 	return bad != 0;
