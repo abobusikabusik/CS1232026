@@ -93,25 +93,22 @@ static void ring_produce(struct lab13_dev *d, size_t n)
 
 static int lab13_open(struct inode *inode, struct file *f)
 {
-	/*
-	 * TODO 3a. Знайти наш пристрій і запам'ятати його у файлі:
-	 *   - inode->i_cdev вказує на поле cdev всередині struct lab13_dev;
-	 *     саму структуру поверне container_of(ptr, тип, поле);
-	 *   - покладіть її в f->private_data — read, write, poll, ioctl і
-	 *     release беруть пристрій саме звідти;
-	 *   - під d->lock збільшіть d->st.opens;
-	 *   - поверніть stream_open(inode, f): позиції у файлі немає, це
-	 *     потік байтів, як канал.
-	 */
-	return -ENODEV;
+	struct lab13_dev *d = container_of(inode->i_cdev, struct lab13_dev, cdev);
+
+	f->private_data = d;
+	mutex_lock(&d->lock);
+	d->st.opens++;
+	mutex_unlock(&d->lock);
+	return stream_open(inode, f);
 }
 
 static int lab13_release(struct inode *inode, struct file *f)
 {
 	struct lab13_dev *d = f->private_data;
 
-	/* TODO 3b. Під d->lock зменшити d->st.opens. */
-	(void)d;
+	mutex_lock(&d->lock);
+	d->st.opens--;
+	mutex_unlock(&d->lock);
 	return 0;
 }
 
@@ -283,20 +280,35 @@ static const struct class lab13_class = {
 /* Підготувати пристрій номер i і зробити його видимим. */
 static int lab13_dev_setup(struct lab13_dev *d, int i)
 {
-	/*
-	 * TODO 2a. Підготувати пристрій номер i і зробити його видимим:
-	 *   1. Буфер: kmalloc(bufsize, GFP_KERNEL) у d->buf, d->size = bufsize.
-	 *   2. mutex_init(&d->lock), init_waitqueue_head для readq і writeq.
-	 *   3. cdev_init(&d->cdev, &lab13_fops); d->cdev.owner = THIS_MODULE;
-	 *      cdev_add(&d->cdev, MKDEV(MAJOR(lab13_devt), i), 1).
-	 *      Після cdev_add open може прийти будь-якої миті — тому кроки
-	 *      1–2 мають бути зроблені ДО нього.
-	 *   4. device_create(&lab13_class, NULL, номер, d, LAB13_NAME "-%d", i)
-	 *      у d->dev; помилку перевіряти IS_ERR/PTR_ERR, а не на NULL.
-	 * На кожну помилку — прибрати вже зроблене у зворотному порядку
-	 * (goto на мітки внизу функції) і повернути код помилки.
-	 */
-	return -ENODEV;
+	int err;
+
+	d->buf = kmalloc(bufsize, GFP_KERNEL);
+	if (!d->buf)
+		return -ENOMEM;
+	d->size = bufsize;
+	mutex_init(&d->lock);
+	init_waitqueue_head(&d->readq);
+	init_waitqueue_head(&d->writeq);
+
+	cdev_init(&d->cdev, &lab13_fops);
+	d->cdev.owner = THIS_MODULE;
+	err = cdev_add(&d->cdev, MKDEV(MAJOR(lab13_devt), i), 1);
+	if (err)
+		goto err_free;
+
+	d->dev = device_create(&lab13_class, NULL, MKDEV(MAJOR(lab13_devt), i), d,
+			       LAB13_NAME "-%d", i);
+	if (IS_ERR(d->dev)) {
+		err = PTR_ERR(d->dev);
+		goto err_cdev;
+	}
+	return 0;
+
+err_cdev:
+	cdev_del(&d->cdev);
+err_free:
+	kfree(d->buf);
+	return err;
 }
 
 /* Прибрати пристрій — у порядку, зворотному до lab13_dev_setup (готово). */
@@ -315,19 +327,39 @@ static int __init lab13_init(void)
 	    bufsize > LAB13_MAXBUF)
 		return -EINVAL;
 
-	/*
-	 * TODO 2b. Зареєструвати драйвер у порядку, дзеркальному до lab13_exit:
-	 *   1. alloc_chrdev_region(&lab13_devt, 0, ndevs, LAB13_NAME) —
-	 *      ядро вибере старший номер, молодші 0..ndevs-1 наші;
-	 *   2. class_register(&lab13_class);
-	 *   3. lab13_devs = kcalloc(ndevs, sizeof(*lab13_devs), GFP_KERNEL);
-	 *   4. lab13_dev_setup для кожного i;
-	 *   5. pr_info("lab13_ring: major=%d ndevs=%d bufsize=%u\n", ...).
-	 * Помилка на кроці k — прибрати кроки k-1, ..., 1 (goto), для вже
-	 * готових пристроїв — lab13_dev_teardown у зворотному порядку.
-	 */
-	(void)i;
-	return err ? err : -ENODEV;
+	err = alloc_chrdev_region(&lab13_devt, 0, ndevs, LAB13_NAME);
+	if (err)
+		return err;
+
+	err = class_register(&lab13_class);
+	if (err)
+		goto err_region;
+
+	lab13_devs = kcalloc(ndevs, sizeof(*lab13_devs), GFP_KERNEL);
+	if (!lab13_devs) {
+		err = -ENOMEM;
+		goto err_class;
+	}
+
+	for (i = 0; i < ndevs; i++) {
+		err = lab13_dev_setup(&lab13_devs[i], i);
+		if (err)
+			goto err_devs;
+	}
+
+	pr_info("lab13_ring: major=%d ndevs=%d bufsize=%u\n",
+		MAJOR(lab13_devt), ndevs, bufsize);
+	return 0;
+
+err_devs:
+	while (--i >= 0)
+		lab13_dev_teardown(&lab13_devs[i]);
+	kfree(lab13_devs);
+err_class:
+	class_unregister(&lab13_class);
+err_region:
+	unregister_chrdev_region(lab13_devt, ndevs);
+	return err;
 }
 
 static void __exit lab13_exit(void)
