@@ -209,15 +209,15 @@ static __poll_t lab13_poll(struct file *f, poll_table *pt)
 	struct lab13_dev *d = f->private_data;
 	__poll_t mask = 0;
 
-	/*
-	 * TODO 6. Сказати poll/select/epoll, що можна зробити зараз:
-	 *   - poll_wait(f, черга, pt) для d->readq і d->writeq — це НЕ сон,
-	 *     лише реєстрація черг, щоб wake_up у read/write розбудив
-	 *     того, хто чекає в poll;
-	 *   - під d->lock: є дані → EPOLLIN | EPOLLRDNORM; є місце →
-	 *     EPOLLOUT | EPOLLWRNORM.
-	 */
-	(void)d;
+	poll_wait(f, &d->readq, pt);
+	poll_wait(f, &d->writeq, pt);
+
+	mutex_lock(&d->lock);
+	if (d->used > 0)
+		mask |= EPOLLIN | EPOLLRDNORM;
+	if (d->used < d->size)
+		mask |= EPOLLOUT | EPOLLWRNORM;
+	mutex_unlock(&d->lock);
 	return mask;
 }
 
@@ -228,7 +228,6 @@ static long lab13_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	struct lab13_dev *d = f->private_data;
 	void __user *uarg = (void __user *)arg;
 
-	(void)uarg;
 	switch (cmd) {
 	case LAB13_IOC_CLEAR:
 		mutex_lock(&d->lock);
@@ -237,22 +236,49 @@ static long lab13_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		wake_up_interruptible(&d->writeq);
 		return 0;
 
-	/*
-	 * TODO 7. Ще дві команди з lab13_ioctl.h:
-	 *   LAB13_IOC_GET_STATS — скопіювати d->st у локальну struct
-	 *     lab13_stats під d->lock, дописати used, size і minor
-	 *     (MINOR(d->cdev.dev)) і віддати copy_to_user(uarg, ...);
-	 *     поганий вказівник → -EFAULT. Копіювати — вже без м'ютекса.
-	 *   LAB13_IOC_RESIZE — прочитати u32 з uarg (get_user), перевірити
-	 *     межі LAB13_MINBUF..LAB13_MAXBUF (-EINVAL), виділити новий буфер
-	 *     kmalloc(..., GFP_KERNEL) ДО м'ютекса, під м'ютексом: буфер не
-	 *     порожній → -EBUSY (і звільнити новий), інакше підмінити d->buf,
-	 *     d->size, обнулити head і tail; старий буфер звільнити після
-	 *     mutex_unlock і розбудити письменників.
-	 */
+	case LAB13_IOC_GET_STATS: {
+		struct lab13_stats st;
+
+		mutex_lock(&d->lock);
+		st = d->st;
+		st.used = d->used;
+		st.size = d->size;
+		st.minor = MINOR(d->cdev.dev);
+		mutex_unlock(&d->lock);
+		if (copy_to_user(uarg, &st, sizeof(st)))
+			return -EFAULT;
+		return 0;
+	}
+
+	case LAB13_IOC_RESIZE: {
+		u32 n;
+		char *nb, *old;
+
+		if (get_user(n, (u32 __user *)uarg))
+			return -EFAULT;
+		if (n < LAB13_MINBUF || n > LAB13_MAXBUF)
+			return -EINVAL;
+		nb = kmalloc(n, GFP_KERNEL);
+		if (!nb)
+			return -ENOMEM;
+		mutex_lock(&d->lock);
+		if (d->used) {
+			mutex_unlock(&d->lock);
+			kfree(nb);
+			return -EBUSY;
+		}
+		old = d->buf;
+		d->buf = nb;
+		d->size = n;
+		d->head = d->tail = 0;
+		mutex_unlock(&d->lock);
+		kfree(old);
+		wake_up_interruptible(&d->writeq);
+		return 0;
+	}
 
 	default:
-		return -ENOTTY;	/* «не та команда для цього пристрою» */
+		return -ENOTTY;
 	}
 }
 
