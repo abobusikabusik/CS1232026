@@ -117,51 +117,89 @@ static int lab13_release(struct inode *inode, struct file *f)
 static ssize_t lab13_read(struct file *f, char __user *ubuf, size_t count, loff_t *ppos)
 {
 	struct lab13_dev *d = f->private_data;
+	size_t done = 0;
 
-	/*
-	 * TODO 4. Читання з кільцевого буфера (як із каналу):
-	 *   1. count == 0 → повернути 0.
-	 *   2. Взяти d->lock через mutex_lock_interruptible; перерваний
-	 *      сигналом → -ERESTARTSYS.
-	 *   3. Поки буфер порожній (d->used == 0):
-	 *        - з O_NONBLOCK у f->f_flags — відпустити м'ютекс, -EAGAIN;
-	 *        - інакше d->st.reads_blocked++, ВІДПУСТИТИ м'ютекс і спати:
-	 *          wait_event_interruptible(d->readq, READ_ONCE(d->used) > 0);
-	 *          ненуль (сигнал) → -ERESTARTSYS; потім знову взяти м'ютекс
-	 *          і перевірити умову ще раз — дані міг забрати інший читач.
-	 *   4. Копіювати copy_to_user у ubuf, доки done < count і буфер не
-	 *      порожній, шматками min(count - done, ring_read_span(d)) від
-	 *      d->buf + d->tail; після кожного — ring_consume(d, скопійовано).
-	 *      copy_to_user повертає, скільки байтів НЕ скопіював: якщо не
-	 *      нуль — врахувати скопійовану частину і зупинитися.
-	 *   5. d->st.bytes_read += done; відпустити м'ютекс.
-	 *   6. done == 0 → -EFAULT; інакше розбудити письменників
-	 *      (wake_up_interruptible(&d->writeq)) і повернути done.
-	 * Спати з м'ютексом не можна: письменник, який має розбудити
-	 * читача, сам на цьому м'ютексі й зависне.
-	 */
-	(void)d;
-	return -EINVAL;
+	if (count == 0)
+		return 0;
+
+	if (mutex_lock_interruptible(&d->lock))
+		return -ERESTARTSYS;
+
+	while (d->used == 0) {
+		if (f->f_flags & O_NONBLOCK) {
+			mutex_unlock(&d->lock);
+			return -EAGAIN;
+		}
+		d->st.reads_blocked++;
+		mutex_unlock(&d->lock);
+		if (wait_event_interruptible(d->readq, READ_ONCE(d->used) > 0))
+			return -ERESTARTSYS;
+		if (mutex_lock_interruptible(&d->lock))
+			return -ERESTARTSYS;
+	}
+
+	while (done < count && d->used > 0) {
+		size_t chunk = min(count - done, ring_read_span(d));
+		size_t left = copy_to_user(ubuf + done, d->buf + d->tail, chunk);
+		size_t copied = chunk - left;
+
+		ring_consume(d, copied);
+		done += copied;
+		if (left)
+			break;
+	}
+	d->st.bytes_read += done;
+	mutex_unlock(&d->lock);
+
+	if (done == 0)
+		return -EFAULT;
+	wake_up_interruptible(&d->writeq);
+	return done;
 }
 
 static ssize_t lab13_write(struct file *f, const char __user *ubuf, size_t count,
 			   loff_t *ppos)
 {
 	struct lab13_dev *d = f->private_data;
+	size_t done = 0;
 
-	/*
-	 * TODO 5. Запис — дзеркало читання:
-	 *   - повний буфер (d->used == d->size): з O_NONBLOCK — -EAGAIN,
-	 *     інакше d->st.writes_blocked++ і спати на d->writeq, поки
-	 *     READ_ONCE(d->used) < READ_ONCE(d->size);
-	 *   - копіювати copy_from_user у d->buf + d->head шматками
-	 *     min(count - done, ring_write_span(d)), після кожного —
-	 *     ring_produce; не вмістилося все — повернути, скільки вмістилося
-	 *     (неповний запис, як у каналу);
-	 *   - d->st.bytes_written += done; розбудити читачів (d->readq).
-	 */
-	(void)d;
-	return -EINVAL;
+	if (count == 0)
+		return 0;
+
+	if (mutex_lock_interruptible(&d->lock))
+		return -ERESTARTSYS;
+
+	while (d->used == d->size) {
+		if (f->f_flags & O_NONBLOCK) {
+			mutex_unlock(&d->lock);
+			return -EAGAIN;
+		}
+		d->st.writes_blocked++;
+		mutex_unlock(&d->lock);
+		if (wait_event_interruptible(d->writeq,
+					     READ_ONCE(d->used) < READ_ONCE(d->size)))
+			return -ERESTARTSYS;
+		if (mutex_lock_interruptible(&d->lock))
+			return -ERESTARTSYS;
+	}
+
+	while (done < count && d->used < d->size) {
+		size_t chunk = min(count - done, ring_write_span(d));
+		size_t left = copy_from_user(d->buf + d->head, ubuf + done, chunk);
+		size_t copied = chunk - left;
+
+		ring_produce(d, copied);
+		done += copied;
+		if (left)
+			break;
+	}
+	d->st.bytes_written += done;
+	mutex_unlock(&d->lock);
+
+	if (done == 0)
+		return -EFAULT;
+	wake_up_interruptible(&d->readq);
+	return done;
 }
 
 /* ───────────────────────── poll ───────────────────────── */
